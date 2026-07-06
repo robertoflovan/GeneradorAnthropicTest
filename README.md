@@ -34,6 +34,22 @@ npm run generate -- -- --url http://localhost:3000 --steps-file flows/example.md
 
 Ese flag manda esas credenciales de prueba al modelo para que pueda navegar durante la exploracion. El archivo generado sigue usando `process.env.POC_USERNAME` y `process.env.POC_PASSWORD`; no deberia hardcodear los valores.
 
+## Preanalisis barato del repo de la app
+
+La rama experimental permite generar un manifest compacto del repo de desarrollo de la app bajo prueba. La idea es pasar al agente rutas, pantallas, controles, ids y `data-testid` relevantes para que explore con mas punteria.
+
+```powershell
+npm run analyze-repo -- -- --app-repo C:\ruta\a\la\app --query-file flows/reporte-quincena-generico.md --out output\app-manifest.json
+```
+
+Luego se puede correr el generador usando ese contexto:
+
+```powershell
+npm run generate -- -- --url http://localhost:3000 --steps-file flows/reporte-quincena-generico.md --repo-manifest output\app-manifest.json --trace
+```
+
+Para comparar, ejecuta el mismo flujo una vez sin `--repo-manifest` y otra vez con `--repo-manifest`, revisando en `*.notes.md` los turns, costo aproximado, tokens reportados y calidad de selectores/evidencia.
+
 ## Salida
 
 Cada corrida crea archivos en `output/`:
@@ -61,6 +77,7 @@ Las mas importantes:
 - `--test-id-attribute data-qa`: cambia el atributo de test id.
 - `--ignore-https-errors`: util para ambientes internos con certificados raros.
 - `--dry-run`: imprime el prompt redacted sin llamar a Anthropic.
+- `--repo-manifest output/app-manifest.json`: agrega contexto estatico del repo de la app.
 - `--java`: genera Java Selenium/JUnit 5 en vez de Playwright TypeScript.
 - `--target playwright|java-selenium`: forma explicita de elegir el target.
 

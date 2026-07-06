@@ -11,6 +11,7 @@ type CliOptions = {
   url?: string;
   steps?: string;
   stepsFile?: string;
+  repoManifest?: string;
   outDir: string;
   model?: string;
   maxTurns: number;
@@ -132,7 +133,8 @@ async function main() {
 
   const steps = options.steps ?? (await readFile(path.resolve(options.stepsFile!), "utf8"));
   registerRuntimeSecrets(steps);
-  const prompt = buildPrompt(baseUrl, steps, options.shareCredentials, options.outputTarget);
+  const repoManifestContext = options.repoManifest ? await buildRepoManifestContext(options.repoManifest, steps) : undefined;
+  const prompt = buildPrompt(baseUrl, steps, options.shareCredentials, options.outputTarget, repoManifestContext);
   const mcpArgs = buildPlaywrightMcpArgs(options);
 
   if (options.dryRun) {
@@ -147,6 +149,9 @@ async function main() {
   console.log(`URL: ${baseUrl}`);
   console.log(`Modelo: ${options.model ?? "default del SDK"}`);
   console.log(`Salida: ${labelForTarget(options.outputTarget)}`);
+  if (options.repoManifest) {
+    console.log(`Repo manifest: ${options.repoManifest}`);
+  }
   console.log(`Max turns: ${options.maxTurns}`);
   if (options.maxCostUsd !== undefined) {
     console.log(`Max cost USD: ${options.maxCostUsd}`);
@@ -279,6 +284,9 @@ function parseArgs(argv: string[]): CliOptions {
       case "--steps-file":
         options.stepsFile = takeValue(argv, ++i, arg);
         break;
+      case "--repo-manifest":
+        options.repoManifest = takeValue(argv, ++i, arg);
+        break;
       case "--out-dir":
         options.outDir = takeValue(argv, ++i, arg);
         break;
@@ -342,7 +350,13 @@ function parseArgs(argv: string[]): CliOptions {
   return options;
 }
 
-function buildPrompt(baseUrl: string, steps: string, shareCredentials: boolean, outputTarget: OutputTarget) {
+function buildPrompt(
+  baseUrl: string,
+  steps: string,
+  shareCredentials: boolean,
+  outputTarget: OutputTarget,
+  repoManifestContext?: string
+) {
   const credentialReference =
     outputTarget === "java-selenium"
       ? 'System.getenv("POC_USERNAME") y System.getenv("POC_PASSWORD")'
@@ -358,12 +372,26 @@ Estas credenciales se comparten solo para navegar ahora. No las hardcodees en el
     : `
 No se comparten valores reales de credenciales en esta corrida. Si el flujo requiere login, genera codigo que use ${credentialReference}, y documenta cualquier parte que no pudiste explorar.
 `;
+  const repoContext = repoManifestContext
+    ? `
+Contexto estatico del repo de desarrollo:
+${repoManifestContext}
+
+Como usar este contexto:
+- Es evidencia estatica extraida del codigo, no una observacion runtime.
+- Usalo para priorizar rutas, pantallas y selectores durante la exploracion.
+- Valida los datos importantes con Playwright MCP antes de afirmarlos como observedEvidence.
+- Si la UI real contradice el repo, confia en la UI real y documenta la diferencia.
+`
+    : "";
 
   return `
 URL base:
 ${baseUrl}
 
 ${credentialContext}
+
+${repoContext}
 
 Pasos del cliente:
 ${steps}
@@ -374,6 +402,127 @@ Entrega:
 - Usa nombres de test y variables legibles para negocio.
 - Si el flujo permite crear datos, usa nombres claramente marcados como prueba.
 `.trim();
+}
+
+async function buildRepoManifestContext(manifestPath: string, steps: string) {
+  const raw = await readFile(path.resolve(manifestPath), "utf8");
+  const manifest = JSON.parse(raw) as any;
+  const queryTokens = tokenizeRepoContext(steps);
+  const screens = Array.isArray(manifest.screens)
+    ? manifest.screens
+        .map((screen: any) => ({
+          ...screen,
+          score: scoreRepoScreen(screen, queryTokens),
+        }))
+        .sort((a: any, b: any) => (b.score ?? 0) - (a.score ?? 0))
+        .slice(0, 6)
+        .map(compactScreenForPrompt)
+    : [];
+  const routes = Array.isArray(manifest.routes)
+    ? manifest.routes
+        .map((route: any) => ({
+          ...route,
+          score: scoreRepoText(`${route.path ?? ""} ${route.sourceFile ?? ""}`, queryTokens),
+        }))
+        .sort((a: any, b: any) => (b.score ?? 0) - (a.score ?? 0))
+        .slice(0, 25)
+        .map((route: any) => ({
+          path: route.path,
+          kind: route.kind,
+          sourceFile: route.sourceFile,
+          score: route.score,
+        }))
+    : [];
+
+  const compact = {
+    source: "static_repo_preanalysis",
+    manifestFile: path.basename(manifestPath),
+    packageName: manifest.packageName,
+    frameworks: manifest.frameworks,
+    filesAnalyzed: manifest.filesAnalyzed,
+    rankedScreens: screens,
+    routeCandidates: routes,
+  };
+  const serialized = JSON.stringify(compact, null, 2);
+  const maxChars = 12000;
+
+  return serialized.length <= maxChars ? serialized : `${serialized.slice(0, maxChars)}\n... [manifest truncado]`;
+}
+
+function compactScreenForPrompt(screen: any) {
+  return {
+    name: screen.name,
+    route: screen.route,
+    sourceFile: screen.sourceFile,
+    score: screen.score,
+    headings: Array.isArray(screen.headings) ? screen.headings.slice(0, 5) : [],
+    controls: Array.isArray(screen.controls) ? screen.controls.slice(0, 18).map(compactControlForPrompt) : [],
+    keywords: Array.isArray(screen.keywords) ? screen.keywords.slice(0, 25) : [],
+  };
+}
+
+function compactControlForPrompt(control: any) {
+  return Object.fromEntries(
+    ["kind", "name", "selector", "testId", "id", "role", "type"]
+      .map((key) => [key, control[key]])
+      .filter(([, value]) => value !== undefined && value !== "")
+  );
+}
+
+function scoreRepoScreen(screen: any, queryTokens: string[]) {
+  return scoreRepoText(
+    [
+      screen.name,
+      screen.route,
+      screen.sourceFile,
+      ...(Array.isArray(screen.headings) ? screen.headings : []),
+      ...(Array.isArray(screen.keywords) ? screen.keywords : []),
+      ...(Array.isArray(screen.controls)
+        ? screen.controls.flatMap((control: any) => [
+            control.name,
+            control.selector,
+            control.testId,
+            control.id,
+            control.role,
+          ])
+        : []),
+    ]
+      .filter(Boolean)
+      .join(" "),
+    queryTokens
+  );
+}
+
+function scoreRepoText(value: string, queryTokens: string[]) {
+  if (queryTokens.length === 0) {
+    return 0;
+  }
+
+  const tokens = new Set(tokenizeRepoContext(value));
+  let score = 0;
+
+  for (const queryToken of queryTokens) {
+    if (tokens.has(queryToken)) {
+      score += 4;
+      continue;
+    }
+
+    if (Array.from(tokens).some((token) => token.includes(queryToken) || queryToken.includes(token))) {
+      score += 1;
+    }
+  }
+
+  return score;
+}
+
+function tokenizeRepoContext(value: string) {
+  return (
+    value
+      .normalize("NFD")
+      .replace(/\p{Diacritic}/gu, "")
+      .toLowerCase()
+      .match(/[a-z0-9]{3,}/g) ?? []
+  );
 }
 
 function buildPlaywrightMcpArgs(options: CliOptions) {
@@ -569,6 +718,7 @@ function buildNotes(finalMessage: any, generated: GeneratedFlow, baseUrl: string
 - Turns: ${finalMessage.num_turns ?? "n/d"}
 - Costo aproximado: ${cost}
 - Credenciales compartidas con el modelo: ${options.shareCredentials ? "si, desde variables POC_*" : "no"}
+- Repo manifest usado: ${options.repoManifest ?? "no"}
 - Playwright MCP usado: ${usedPlaywrightMcp ? "si" : "no"}
 - Estado de exploracion reportado: ${generated.explorationStatus ?? "no_reportado"}
 
@@ -736,8 +886,8 @@ function registerRuntimeSecrets(text: string) {
 function extractInlineCredentialValues(text: string) {
   const values = new Set<string>();
   const patterns = [
-    /\b(?:pass|password|pwd|contrasena|contraseña)\s*(?:=|:|es|de)?\s*["']?([^\s"',.;]+)/gi,
-    /\b(?:clave|secret)\s*(?:=|:|es|de)?\s*["']?([^\s"',.;]+)/gi,
+    /\b(?:password|pass|pwd|contrasena|contraseña)\b\s*(?:=|:|es|de)\s*["']?([^\s"',.;]+)/gi,
+    /\b(?:clave|secret)\b\s*(?:=|:|es|de)\s*["']?([^\s"',.;]+)/gi,
   ];
 
   for (const pattern of patterns) {
@@ -810,6 +960,7 @@ Opciones:
   --url <url>                 URL base de la app. Alternativa: APP_UNDER_TEST_URL.
   --steps <texto>             Pasos en lenguaje natural.
   --steps-file <ruta>         Archivo markdown/texto con pasos.
+  --repo-manifest <ruta>      Manifest compacto generado por analyze-repo.
   --out-dir <ruta>            Carpeta de salida. Default: output.
   --model <modelo>            Alias o modelo Claude. Default: POC_MODEL o SDK.
   --max-turns <n>             Maximo de vueltas agenticas. Default: POC_MAX_TURNS o 18.

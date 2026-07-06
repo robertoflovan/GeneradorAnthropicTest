@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "analyze-repo": "tsx src/analyze-repo.ts",
     "generate": "tsx src/generate-flow.ts",
     "check": "tsc --noEmit"
   },
